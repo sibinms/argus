@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 
+from argus import reporting
 from argus.context.gather import Context
 from argus.curator.evidence import quote_appears_in_context
 from argus.fingerprint import fingerprint as _fingerprint
@@ -154,7 +155,8 @@ def recurate_with_replies(
     # shouldn't abort posting the rest of an otherwise-successful run.
     try:
         decisions = curate_with_model(augmented, context, model, fallbacks or [])
-    except Exception:
+    except Exception as exc:
+        reporting.failed(exc)
         logger.warning("failed to re-curate findings with replies", exc_info=True)
         return findings
 

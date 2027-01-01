@@ -41,6 +41,7 @@ from github.PullRequest import ReviewComment
 from github.PullRequestComment import PullRequestComment
 
 from argus.config import PostingConfig
+from argus import reporting
 from argus.context.gather import Context
 from argus.curator.curate import recurate_with_replies
 from argus.fingerprint import fingerprint as _fingerprint
@@ -380,7 +381,8 @@ def _fetch_review_threads(repo_full_name: str, pr_number: int, token: str) -> li
     already treat an empty list as "nothing to do here"."""
     try:
         return _graphql_review_threads(repo_full_name, pr_number, token)
-    except Exception:
+    except Exception as exc:
+        reporting.failed(exc)
         logger.warning("failed to fetch review threads", exc_info=True)
         return []
 
@@ -415,7 +417,8 @@ def post_to_github(
     # Fetched once — reply-awareness and addressed-thread resolution both
     # need the same review-thread data, so share the one GraphQL round-trip
     # instead of each making their own.
-    threads = _fetch_review_threads(repo_full_name, pr_number, token)
+    with reporting.measure("stage", "discussion"):
+        threads = _fetch_review_threads(repo_full_name, pr_number, token)
     posted_inline = _posted_inline_comments(pr)
 
     # A finding still flagged but with a reply on its thread (from someone
@@ -435,9 +438,11 @@ def post_to_github(
         reconstructed = _reconstruct_finding(posted_inline[fp])
         if reconstructed is not None:
             stale_targets.append(reconstructed)
-    combined = recurate_with_replies(
-        findings + stale_targets, replies, context, curator_model, curator_fallbacks
-    )
+    with reporting.measure("stage", "replies"):
+        combined = recurate_with_replies(
+            findings + stale_targets, replies, context, curator_model, curator_fallbacks
+        )
+        reporting.mark_unused()
     # Sliced back out by position rather than relied on as the same objects
     # in place — recurate_with_replies mutates its Finding objects today,
     # but this way the split is correct even if that ever changes to
@@ -528,6 +533,7 @@ def post_to_github(
     # just diffs a slightly wider (but still bounded) range, and any run
     # that does post immediately snaps the marker back to the true head.
     if not new_comments and not new_overflow and event == _last_bot_event(pr):
+        reporting.update(status="unchanged", reason=None, unpostedVerdict=v)
         return
 
     if overflow_findings or bumped_by_cap:
@@ -537,8 +543,9 @@ def post_to_github(
     else:
         review_body = header
     review_body = f"{review_body}\n\n<!-- argus:reviewed-sha:{pr.head.sha} -->"
+    body_only = False
     try:
-        pr.create_review(body=review_body, event=event, comments=new_comments)
+        review = pr.create_review(body=review_body, event=event, comments=new_comments)
     except GithubException as e:
         status = getattr(e, "status", None)
         message = str(e).lower()
@@ -546,14 +553,17 @@ def post_to_github(
             "not permitted to approve" in message
             or "request changes on your own pull request" in message
         ):
-            pr.create_review(body=review_body, event="COMMENT", comments=new_comments)
+            review = pr.create_review(body=review_body, event="COMMENT", comments=new_comments)
         elif new_comments and status == 422:
             # The inline comment landed on a line outside the diff; retry body-only.
             # Use COMMENT rather than the original event so REQUEST_CHANGES doesn't
             # cause a second 422 when the token owner is the PR author.
-            pr.create_review(body=review_body, event="COMMENT")
+            body_only = True
+            review = pr.create_review(body=review_body, event="COMMENT")
         else:
             raise
+
+    reporting.posted(review, v, inline_to_post, new_overflow, body_only)
 
     # Posted after the review, deliberately not caught: a failure here means
     # real findings didn't reach the PR at all, which should fail the run
@@ -561,4 +571,5 @@ def post_to_github(
     # comments above are safely posted, so an overflow failure doesn't take
     # those down as collateral damage.
     if new_overflow:
-        pr.create_issue_comment(_overflow_comment_body(new_overflow))
+        comment = pr.create_issue_comment(_overflow_comment_body(new_overflow))
+        reporting.delivered(comment, body_only)
