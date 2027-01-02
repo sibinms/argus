@@ -8,7 +8,9 @@ import logging
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from contextvars import copy_context
 
+from argus import reporting
 from argus.config import Config
 from argus.context.gather import Context
 from argus.checks import Check, load_checks
@@ -24,7 +26,10 @@ def _run_lens_isolated(
     lens: Lens, context: Context, model: str, fallbacks: Sequence[str] = ()
 ) -> list[Finding] | None:
     try:
-        return run_lens(lens, context, model, fallbacks)
+        with reporting.measure("ai", lens.name, lens=lens):
+            result = run_lens(lens, context, model, fallbacks)
+            reporting.annotate(count=len(result))
+            return result
     except Exception:
         # One lens's provider call failing (bad request, timeout, rate limit,
         # anything) shouldn't cost the other seven their findings — that
@@ -42,7 +47,10 @@ def _run_check_isolated(name: str, check: Check, context: Context) -> list[Findi
     nothing, None means it blew up (a bug in the check, not a provider
     outage) and was skipped."""
     try:
-        return check(context)
+        with reporting.measure("rule", name):
+            result = check(context)
+            reporting.annotate(count=len(result))
+            return result
     except Exception:
         logger.warning("check %r failed, skipping it for this review", name, exc_info=True)
         return None
@@ -60,6 +68,7 @@ def run_review(context: Context, config: Config) -> list[Finding]:
     """
     lenses = load_lenses(config.lenses)
     checks = load_checks(config.checks)
+    reporting.manifest(lenses, checks, config.lenses)
 
     check_results = [_run_check_isolated(name, check, context) for name, check in checks]
     check_findings = [f for result in check_results if result is not None for f in result]
@@ -74,13 +83,21 @@ def run_review(context: Context, config: Config) -> list[Finding]:
     # every lens what the PR is trying to do and what invariants to verify —
     # exactly the shared context that prevents cross-file bugs from being missed.
     if not context.pr_summary:
-        summary = generate_pr_summary(context, config.models.lens, config.models.lens_fallbacks)
+        with reporting.measure("stage", "plan"):
+            summary = generate_pr_summary(context, config.models.lens, config.models.lens_fallbacks)
+            if not summary or not summary.strip():
+                reporting.invalid()
         context = replace(context, pr_summary=summary)
 
     with ThreadPoolExecutor(max_workers=max(len(lenses), 1)) as executor:
         futures = [
             executor.submit(
-                _run_lens_isolated, lens, context, config.models.lens, config.models.lens_fallbacks
+                copy_context().run,
+                _run_lens_isolated,
+                lens,
+                context,
+                config.models.lens,
+                config.models.lens_fallbacks,
             )
             for lens in lenses
         ]
@@ -101,5 +118,10 @@ def run_review(context: Context, config: Config) -> list[Finding]:
         )
 
     all_findings = [finding for result in results if result is not None for finding in result]
-    curated = curate(all_findings, context, config.models.curator, config.models.curator_fallbacks)
+    with reporting.measure("stage", "curate"):
+        if not all_findings:
+            reporting.annotate(state="unneeded")
+        curated = curate(
+            all_findings, context, config.models.curator, config.models.curator_fallbacks
+        )
     return curated + check_findings

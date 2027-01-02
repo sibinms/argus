@@ -35,6 +35,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 
 from litellm import completion, get_model_info, token_counter
 
+from argus import reporting
 from argus.context.gather import Context
 from argus.lenses.base import Finding, Lens
 
@@ -272,6 +273,7 @@ def generate_pr_summary(context: Context, model: str, fallbacks: Sequence[str] =
                     "dropped project standards from planner prompt to fit %s's input budget",
                     model,
                 )
+                reporting.annotate(standardsDropped=True)
                 standards_part = None
 
     if standards_part is not None:
@@ -280,7 +282,8 @@ def generate_pr_summary(context: Context, model: str, fallbacks: Sequence[str] =
     user_prompt = "\n\n".join(parts)
     try:
         return _complete(PLANNER_SYSTEM_PROMPT, user_prompt, model, fallbacks)
-    except Exception:
+    except Exception as exc:
+        reporting.failed(exc)
         # Lenses run fine without a brief, just with less shared context, so
         # this shouldn't fail the whole review — but log it so a planner
         # outage is visible instead of silently degrading review quality.
@@ -356,6 +359,7 @@ def _context_prompt(context: Context, model: str, system_prompt: str) -> str:
         file_parts.pop()
         dropped_files += 1
 
+    reporting.annotate(dropped=dropped_files, standardsDropped=dropped_standards)
     if dropped_files:
         logger.warning(
             "dropped %d file(s) from context to fit %s's input budget", dropped_files, model
@@ -412,9 +416,12 @@ def _complete(
         if models_field is not None:
             kwargs["extra_body"]["models"] = models_field
 
-    def _call() -> str:
+    routed = _litellm_model(model)
+    reporting.requested(model, routed, kwargs.get("extra_body", {}).get("models"))
+
+    def _call() -> tuple[str, object]:
         response = completion(
-            model=_litellm_model(model),
+            model=routed,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -422,7 +429,7 @@ def _complete(
             timeout=120,  # never let a stalled provider hang the whole review
             **kwargs,
         )
-        return response.choices[0].message.content or ""
+        return response.choices[0].message.content or "", getattr(response, "model", None)
 
     # See _WALL_CLOCK_TIMEOUT's own comment for why this wraps completion()'s
     # timeout= rather than trusting it alone. Deliberately not a `with`
@@ -433,7 +440,9 @@ def _complete(
     pool = ThreadPoolExecutor(max_workers=1)
     future = pool.submit(_call)
     try:
-        return future.result(timeout=_WALL_CLOCK_TIMEOUT)
+        content, response_model = future.result(timeout=_WALL_CLOCK_TIMEOUT)
+        reporting.answered(response_model)
+        return content
     except FutureTimeoutError:
         raise TimeoutError(
             f"call to {model} exceeded the {_WALL_CLOCK_TIMEOUT}s wall-clock ceiling"
@@ -472,9 +481,19 @@ def run_lens(
         # A lens returning unparseable output looks identical to "found
         # nothing" downstream, so at least log it — one lens failing
         # shouldn't fail the whole review, but it shouldn't be invisible either.
+        reporting.invalid()
         logger.warning("lens %r returned unparseable output, skipping", lens.name)
         return []
 
+    if not isinstance(raw_findings, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("summary"), str)
+        or not item["summary"].strip()
+        or item.get("confidence", "low") not in ("high", "medium", "low")
+        or (item.get("file") is not None and not isinstance(item.get("file"), str))
+        for item in raw_findings
+    ):
+        reporting.invalid()
     findings = []
     for item in raw_findings:
         if not isinstance(item, dict) or "summary" not in item:
@@ -612,6 +631,7 @@ def curate_with_model(
     try:
         decisions = _extract_json(text)
     except (json.JSONDecodeError, IndexError):
+        reporting.invalid()
         # If the curator's own output is unparseable, keep everything rather
         # than silently dropping findings we can't account for.
         return [
@@ -624,7 +644,14 @@ def curate_with_model(
             for f in findings
         ]
 
+    if not isinstance(decisions, list) or any(
+        not isinstance(item, dict)
+        or item.get("action") not in ("keep", "drop_noise", "drop", "downgrade")
+        for item in decisions
+    ):
+        reporting.invalid()
     if len(decisions) != len(findings):
+        reporting.invalid()
         return [
             {
                 "action": "keep",

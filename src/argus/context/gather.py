@@ -14,6 +14,7 @@ import subprocess  # nosec B404 - only used to shell out to git with a fixed arg
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
+from argus import reporting
 from argus.config import ContextConfig
 from argus.context.budget import apply_budget, is_ignored, truncate_diff_parts
 
@@ -450,6 +451,7 @@ def gather_github(
             # should fall back to the full diff, not crash the run.
             logger.warning("failed to compare since_sha to head, falling back", exc_info=True)
             pr_files = None
+    incremental = pr_files is not None
     if pr_files is None:
         pr_files = list(pr.get_files())
 
@@ -481,6 +483,16 @@ def gather_github(
     # and truncation only ever drops a tail, so zip lines them back up with
     # their paths and stops at whatever survived.
     file_patches = list(zip(changed_paths, diff_parts))
+
+    reporting.scope(
+        pr,
+        since_sha if incremental else None,
+        pr_files,
+        changed_paths,
+        diff_parts,
+        files,
+        diff_truncated,
+    )
 
     # pr.base.sha, not pr.head.sha -- a PR shouldn't be able to rewrite its
     # own review rules within the same diff being reviewed.
