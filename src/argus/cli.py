@@ -9,6 +9,7 @@ from pathlib import Path
 import click
 from github.GithubException import GithubException
 
+from argus import reporting
 from argus.config import DEFAULT_CONFIG_PATH, load_config
 from argus.context.gather import gather_github, gather_local
 from argus.github_app import get_installation_token
@@ -114,6 +115,7 @@ def init():
     "default: drafts are reviewed like any other PR. Overrides skip_drafts from "
     ".argus/config.yml.",
 )
+@reporting.capture
 def review(
     config_path,
     github,
@@ -156,6 +158,7 @@ def review(
                 )
             repo, pr_number = detected
 
+        reporting.identify(repo, pr_number, config.models)
         app_id = os.environ.get("GITHUB_APP_ID")
         app_private_key = os.environ.get("GITHUB_APP_PRIVATE_KEY")
         if app_id and app_private_key:
@@ -170,6 +173,7 @@ def review(
                     "Set GITHUB_TOKEN, or GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY for App auth."
                 )
         if config.skip_drafts and pr_is_draft(repo, pr_number, token):
+            reporting.update(status="draft")
             # Exit 0, not an error: skipping is the configured behaviour.
             click.echo(
                 f"{repo}#{pr_number} is a draft and skip_drafts is on, skipping the review. "
@@ -185,6 +189,7 @@ def review(
     findings = run_review(context, config)
 
     if config.is_active and github:
+        reporting.update(reason="delivery")
         post_to_github(
             repo,
             pr_number,
@@ -201,6 +206,8 @@ def review(
             "mode: active has no effect without --github (there's no PR to post to) — writing a local report instead."
         )
 
+    if github and not config.is_active:
+        reporting.update(status="shadow")
     markdown = write_shadow_report(findings, config.posting)
     click.echo(markdown)
 
